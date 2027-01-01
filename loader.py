@@ -7,7 +7,7 @@ import re
 import os
 
 from .ops import GGMLTensor
-from .dequant import is_quantized, dequantize_tensor
+from .dequant import dequantize, dequantize_functions, dequantize_tensor, is_quantized
 
 IMG_ARCH_LIST = {"flux", "sd1", "sdxl", "sd3", "aura", "hidream", "cosmos", "ltxv", "hyvid", "wan", "lumina2", "qwen_image"}
 TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "qwen2vl", "qwen3", "qwen3vl", "gemma3"}
@@ -467,6 +467,20 @@ def gguf_gemma3_tokenizer_loader(path):
     del reader
     return torch.ByteTensor(list(spm.SerializeToString()))
 
+def dequantize_t5_embedding(weight):
+    if not is_quantized(weight) or weight.tensor_type not in dequantize_functions:
+        return dequantize_tensor(weight, dtype=torch.float16)
+
+    # Bound CPU temporaries for the 256K-entry UMT5 embedding.
+    rows, width = weight.shape
+    packed_rows = weight.data.reshape(rows, -1)
+    embedding = torch.empty((rows, width), dtype=torch.float16, device=weight.device)
+    for start in range(0, rows, 2048):
+        packed = packed_rows[start:start + 2048]
+        target = embedding[start:start + packed.shape[0]]
+        target.copy_(dequantize(packed, weight.tensor_type, target.shape))
+    return embedding
+
 def gguf_clip_loader(path):
     sd, extra = gguf_sd_loader(path, is_text_model=True)
     arch = extra.get("arch_str", None)
@@ -477,7 +491,7 @@ def gguf_clip_loader(path):
             sd["spiece_model"] = gguf_tokenizer_loader(path, sd[temb_key].shape)
             # TODO: dequantizing token embed here is janky but otherwise we OOM due to tensor being massive.
             logging.warning(f"Dequantizing {temb_key} to prevent runtime OOM.")
-            sd[temb_key] = dequantize_tensor(sd[temb_key], dtype=torch.float16)
+            sd[temb_key] = dequantize_t5_embedding(sd[temb_key])
         sd = sd_map_replace(sd, T5_SD_MAP)
     elif arch in {"llama", "qwen2vl", "qwen3", "qwen3vl", "gemma3"}:
         # TODO: pass model_options["vocab_size"] to loader somehow
